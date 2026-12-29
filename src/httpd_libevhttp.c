@@ -25,7 +25,6 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/socket.h> // listen()
-#include <arpa/inet.h> // inet_pton()
 
 #include <event2/http.h>
 #include <event2/http_struct.h> // flags in struct evhttp
@@ -57,6 +56,7 @@ struct httpd_uri_parsed
   struct evhttp_uri *ev_uri;
   struct evkeyvalq query;
   char *path;
+  char *uri_decoded_path;
   httpd_uri_path_parts path_parts;
 };
 
@@ -533,6 +533,7 @@ httpd_request_new(httpd_backend *backend, httpd_server *server, const char *uri,
   CHECK_NULL(L_HTTPD, hreq->out_body = evbuffer_new());
 
   hreq->path = httpd_uri_path_get(hreq->uri_parsed);
+  hreq->uri_decoded_path = httpd_uri_decoded_path_get(hreq->uri_parsed);
   hreq->query = httpd_uri_query_get(hreq->uri_parsed);
   httpd_uri_path_parts_get(&hreq->path_parts, hreq->uri_parsed);
 
@@ -862,49 +863,6 @@ httpd_backend_peer_get(const char **addr, uint16_t *port, httpd_backend *backend
   return 0;
 }
 
-// When removing this workaround then also remove the include of arpa/inet.h
-static bool
-address_is_trusted_workaround(httpd_backend *backend)
-{
-  union net_sockaddr naddr = { 0 };
-  const char *saddr;
-  uint16_t port;
-
-  DPRINTF(E_DBG, L_HTTPD, "Detected libevent version with buggy evhttp_connection_get_addr()\n");
-
-  if (httpd_backend_peer_get(&saddr, &port, backend, NULL) < 0)
-    return false;
-
-  if (inet_pton(AF_INET, saddr, &naddr.sin.sin_addr) == 1)
-    naddr.sa.sa_family = AF_INET;
-  else if (inet_pton(AF_INET6, saddr, &naddr.sin6.sin6_addr) == 1)
-    naddr.sa.sa_family = AF_INET6;
-  else
-    return false;
-
-  return net_peer_address_is_trusted(&naddr);
-}
-
-bool
-httpd_backend_peer_is_trusted(httpd_backend *backend)
-{
-  const struct sockaddr *addr;
-
-  httpd_connection *conn = evhttp_request_get_connection(backend);
-  if (!conn)
-    return false;
-
-  addr = evhttp_connection_get_addr(conn);
-  if (!addr)
-    return false;
-
-  // Workaround for bug in libevent 2.1.6 and .8, see #1775
-  if (addr->sa_family == AF_UNSPEC)
-    return address_is_trusted_workaround(backend);
-
-  return net_peer_address_is_trusted((union net_sockaddr *)addr);
-}
-
 int
 httpd_backend_method_get(enum httpd_methods *method, httpd_backend *backend)
 {
@@ -940,7 +898,7 @@ httpd_uri_parsed_create_fromuri(const char *uri)
 {
   struct httpd_uri_parsed *parsed;
   const char *query;
-  char *path = NULL;
+  char *path_copy = NULL;
   char *path_part;
   char *ptr;
   int i;
@@ -957,11 +915,19 @@ httpd_uri_parsed_create_fromuri(const char *uri)
   if (query && strchr(query, '=') && evhttp_parse_query_str(query, &(parsed->query)) < 0)
     goto error;
 
-  path = strdup(evhttp_uri_get_path(parsed->ev_uri));
-  if (!path || !(parsed->path = evhttp_uridecode(path, 0, NULL)))
+  // parsed->path must be raw, not uri decoded, otherwise %2F will become "/"
+  // and create a false regex match in httpd_request_handler_set(), see
+  // issue #2071. The splitting into path_parsed would also fail.
+  parsed->path = strdup(evhttp_uri_get_path(parsed->ev_uri));
+  if (!parsed->path)
     goto error;
 
-  path_part = strtok_r(path, "/", &ptr);
+  parsed->uri_decoded_path = evhttp_uridecode(parsed->path, 0, NULL);
+  if (!parsed->uri_decoded_path)
+    goto error;
+
+  path_copy = strdup(parsed->path);
+  path_part = strtok_r(path_copy, "/", &ptr);
   for (i = 0; (i < ARRAY_SIZE(parsed->path_parts) && path_part); i++)
     {
       parsed->path_parts[i] = evhttp_uridecode(path_part, 0, NULL);
@@ -972,11 +938,12 @@ httpd_uri_parsed_create_fromuri(const char *uri)
   if (path_part)
     goto error;
 
-  free(path);
+  free(path_copy);
+
   return parsed;
 
  error:
-  free(path);
+  free(path_copy);
   httpd_uri_parsed_free(parsed);
   return NULL;
 }
@@ -989,6 +956,7 @@ httpd_uri_parsed_free(httpd_uri_parsed *parsed)
   if (!parsed)
     return;
 
+  free(parsed->uri_decoded_path);
   free(parsed->path);
   for (i = 0; i < ARRAY_SIZE(parsed->path_parts); i++)
     free(parsed->path_parts[i]);
@@ -1011,6 +979,12 @@ const char *
 httpd_uri_path_get(httpd_uri_parsed *parsed)
 {
   return parsed->path;
+}
+
+const char *
+httpd_uri_decoded_path_get(httpd_uri_parsed *parsed)
+{
+  return parsed->uri_decoded_path;
 }
 
 void

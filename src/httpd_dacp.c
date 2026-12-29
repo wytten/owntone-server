@@ -45,7 +45,7 @@
 #include "player.h"
 #include "listener.h"
 
-#define DACP_VOLUME_STEP 5
+#define DACP_VOLUME_STEP 5.0f
 
 struct dacp_update_request {
   struct httpd_request *hreq;
@@ -548,19 +548,28 @@ speaker_get(struct player_speaker_info *speaker_info, struct httpd_request *hreq
     }
 
   ret = player_speaker_get_byactiveremote(speaker_info, active_remote);
+  if (ret == 0)
+    return 0;
+
+  // A receiver may relay a request with the Active-Remote of another sender,
+  // e.g. a HomePod whose volume is set by a remote control app (pyatv) sends
+  // device-volume with that app's Active-Remote. If the request comes from a
+  // speaker we know, it's still about that speaker.
+  ret = player_speaker_get_byaddress(speaker_info, hreq->peer_address);
   if (ret < 0)
     {
       DPRINTF(E_LOG, L_DACP, "'%s' request from '%s' has unknown Active-Remote: '%s'\n", req_name, hreq->peer_address, remote);
       return -1;
     }
 
+  DPRINTF(E_DBG, L_DACP, "'%s' request from '%s' has unknown Active-Remote '%s', using the speaker with that address\n", req_name, hreq->peer_address, remote);
   return 0;
 }
 
 static int
-speaker_volume_step(struct player_speaker_info *speaker_info, int step)
+speaker_volume_step(struct player_speaker_info *speaker_info, float step)
 {
-  int new_volume;
+  float new_volume;
 
   new_volume = speaker_info->absvol + step;
 
@@ -806,7 +815,7 @@ dacp_playstatus_update_handler(short event_mask, void *ctx)
 static void
 dacp_propget_volume(struct evbuffer *evbuf, struct player_status *status, struct db_queue_item *queue_item)
 {
-  dmap_add_int(evbuf, "cmvo", status->volume);
+  dmap_add_int(evbuf, "cmvo", FLOAT_TO_INT(status->volume));
 }
 
 static void
@@ -911,16 +920,17 @@ dacp_propset_volume(const char *value, struct httpd_request *hreq)
 {
   const char *param;
   uint64_t id;
-  int volume;
+  float volume;
   int ret;
 
-  ret = safe_atoi32(value, &volume);
-  if (ret < 0)
+  if (!value)
     {
-      DPRINTF(E_LOG, L_DACP, "dmcp.volume argument doesn't convert to integer: %s\n", value);
+      DPRINTF(E_LOG, L_DACP, "dmcp.volume is null\n");
 
       return;
     }
+
+  volume = strtof(value, NULL);
 
   param = httpd_query_value_find(hreq->query, "speaker-id");
   if (param)

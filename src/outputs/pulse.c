@@ -92,7 +92,7 @@ static struct media_quality pulse_fallback_quality = { 44100, 16, 2, 0 };
 
 // Converts from 0 - 100 to Pulseaudio's scale
 static inline pa_volume_t
-pulse_from_device_volume(int device_volume)
+pulse_from_device_volume(float device_volume)
 {
   return (PA_VOLUME_MUTED + (device_volume * (PA_VOLUME_NORM - PA_VOLUME_MUTED)) / 100);
 }
@@ -790,11 +790,23 @@ pulse_device_flush(struct output_device *device, int callback_id)
   pa_threaded_mainloop_lock(pulse.mainloop);
 
   ps->callback_id = callback_id;
+  // The stream is only opened on the first write, and set back to NULL by
+  // stream_close(), so a session can exist without a stream. pa_stream_cork()
+  // aborts if the stream is NULL, and cork/flush are only valid on a READY
+  // stream. Nothing to flush in those cases, but still report completion.
+  if (!ps->stream || pa_stream_get_state(ps->stream) != PA_STREAM_READY)
+    {
+      pa_threaded_mainloop_unlock(pulse.mainloop);
+      outputs_cb(ps->callback_id, ps->device_id, OUTPUT_STATE_CONNECTED);
+      ps->callback_id = -1;
+      return 1;
+    }
 
   o = pa_stream_cork(ps->stream, 1, NULL, NULL);
   if (!o)
     {
       DPRINTF(E_LOG, L_LAUDIO, "Pulseaudio could not pause '%s': %s\n", ps->devname, pa_strerror(pa_context_errno(pulse.context)));
+      pa_threaded_mainloop_unlock(pulse.mainloop);
       return -1;
     }
   pa_operation_unref(o);
@@ -803,6 +815,7 @@ pulse_device_flush(struct output_device *device, int callback_id)
   if (!o)
     {
       DPRINTF(E_LOG, L_LAUDIO, "Pulseaudio could not flush '%s': %s\n", ps->devname, pa_strerror(pa_context_errno(pulse.context)));
+      pa_threaded_mainloop_unlock(pulse.mainloop);
       return -1;
     }
   pa_operation_unref(o);
@@ -864,7 +877,7 @@ pulse_device_volume_set(struct output_device *device, int callback_id)
   ps->volume = pulse_from_device_volume(device->volume);
   pa_cvolume_set(&cvol, 2, ps->volume);
 
-  DPRINTF(E_DBG, L_LAUDIO, "Setting Pulseaudio volume for stream %" PRIu32 " to %d (%d)\n", idx, (int)ps->volume, device->volume);
+  DPRINTF(E_DBG, L_LAUDIO, "Setting Pulseaudio volume for stream %" PRIu32 " to %d (%.2f)\n", idx, (int)ps->volume, device->volume);
 
   pa_threaded_mainloop_lock(pulse.mainloop);
 
