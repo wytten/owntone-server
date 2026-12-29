@@ -4,6 +4,10 @@ Set up 2026-11-10 on freshmint (Linux Mint 22.3).
 
 ## Why this exists
 
+freshmint's built-in speakers are dead: they stopped working while it still
+ran macOS, so it's a hardware fault, not a Linux driver problem. Sound has to
+go out over Bluetooth or AirPlay.
+
 PipeWire's built-in AirPlay sinks ("Exercise Room", "Living Room (2)", etc. in
 Sound Preferences) don't work: every receiver answers `RTSP/1.0 403 Forbidden`
 because they require AirPlay 2 pairing, which PipeWire's `raop-sink` can't do.
